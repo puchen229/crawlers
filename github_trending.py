@@ -7,7 +7,8 @@ from datetime import date, datetime, timedelta
 
 from bs4 import BeautifulSoup
 
-from common import esc, fetch, fmt_num, get_json, keyword_hit, load_config, setup_logging
+from common import acquire_lock, esc, fetch, fmt_num, get_json, load_config, setup_logging
+from keywords import compile_keywords, hit
 from notify import is_dry_run, send_telegram
 from state import add_seen, load_seen
 
@@ -15,8 +16,8 @@ NAME = "github_trending"
 log = setup_logging(NAME)
 
 
-def is_ai(repo: dict, keywords: list[str]) -> bool:
-    return keyword_hit(f"{repo['full_name']} {repo.get('description') or ''}", keywords)
+def is_ai(repo: dict, pattern: re.Pattern) -> bool:
+    return hit(f"{repo['full_name']} {repo.get('description') or ''}", pattern)
 
 
 def from_api(cfg: dict) -> list[dict]:
@@ -84,7 +85,12 @@ def block(repo: dict, idx: int) -> list[str]:
 
 
 def main() -> int:
+    if not acquire_lock(NAME):
+        log.warning("已有实例在运行，本次退出")
+        return 0
+
     cfg = load_config()["github_trending"]
+    ai_pattern = compile_keywords(cfg["ai_keywords"])
     repos = from_api(cfg) or from_trending()
     if not repos:
         log.error("Search API 与 Trending 页面均不可用，本次不推送")
@@ -96,7 +102,7 @@ def main() -> int:
         log.info("没有新仓库，不推送")
         return 0
 
-    ai_repos = [r for r in fresh if is_ai(r, cfg["ai_keywords"])][: cfg["ai_limit"]]
+    ai_repos = [r for r in fresh if is_ai(r, ai_pattern)][: cfg["ai_limit"]]
     overall = fresh[: cfg["overall_limit"]]
 
     lines = [

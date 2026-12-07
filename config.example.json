@@ -26,11 +26,6 @@
     ],
     "sources": [
       {
-        "name": "VPS小白 RSS",
-        "url": "https://www.vpsxb.com/feed",
-        "type": "rss"
-      },
-      {
         "name": "VPS大玩家 RSS",
         "url": "https://www.vpsdawanjia.com/feed",
         "type": "rss"
@@ -70,7 +65,7 @@
     "hn_top_n": 30,
     "hn_limit": 8,
     "arxiv_limit": 5,
-    "jqzx_limit": 5,
+    "qbitai_limit": 5,
     "keywords": [
       "AI",
       "LLM",

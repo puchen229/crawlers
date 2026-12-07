@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""AI/科技资讯：Hacker News + arXiv + 机器之心，汇总一次推送。"""
+"""AI/科技资讯：Hacker News + arXiv + 量子位，汇总一次推送。
+
+HN 优先走 Algolia front_page API（一次请求拿到全部热门）；失败时回退到
+Firebase topstories 逐条拉取。
+"""
 from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
+from keywords import compile_keywords, hit
 from common import clean_text, esc, fetch, get_json, load_config, parse_feed, setup_logging
 from notify import is_dry_run, send_telegram
 from state import add_seen, load_seen
@@ -14,21 +19,38 @@ NAME = "ai_news"
 log = setup_logging(NAME)
 
 
-def build_keyword_pattern(keywords: list[str]) -> re.Pattern:
-    """英文按词边界匹配，避免 ai 命中 said/training；允许复数与 open-source 变体。"""
-    parts = []
-    for kw in keywords:
-        k = kw.lower()
-        if k == "ai":
-            parts.append(r"\bai\b|openai")
-        elif k == "open source":
-            parts.append(r"open[\s-]?source")
-        else:
-            parts.append(rf"\b{re.escape(k)}(?:s)?\b")
-    return re.compile("|".join(parts), re.IGNORECASE)
-
-
 def fetch_hn(cfg: dict, pattern: re.Pattern) -> list[dict]:
+    """Hacker News：Algolia front_page 优先，回退 Firebase topstories。"""
+    items = _hn_front_page(cfg, pattern)
+    if items:
+        return items
+    log.warning("Algolia front_page 失败，回退 Firebase topstories")
+    return _hn_topstories(cfg, pattern)
+
+
+def _hn_front_page(cfg: dict, pattern: re.Pattern) -> list[dict]:
+    data = get_json(
+        "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50", log=log
+    )
+    if not isinstance(data, dict) or not data.get("hits"):
+        return []
+    picked = []
+    for item in data["hits"]:
+        title = (item.get("title") or "").strip()
+        if not title or not hit(title, pattern):
+            continue
+        picked.append({
+            "title": title,
+            "link": f"https://news.ycombinator.com/item?id={item['objectID']}",
+            "score": item.get("points", 0),
+        })
+    picked.sort(key=lambda x: x["score"], reverse=True)
+    result = picked[: cfg["hn_limit"]]
+    log.info("HN front_page 命中 %d 条，取前 %d", len(picked), len(result))
+    return result
+
+
+def _hn_topstories(cfg: dict, pattern: re.Pattern) -> list[dict]:
     ids = get_json("https://hacker-news.firebaseio.com/v0/topstories.json", log=log)
     if not isinstance(ids, list) or not ids:
         log.warning("HN topstories 获取失败，跳过")
@@ -40,7 +62,7 @@ def fetch_hn(cfg: dict, pattern: re.Pattern) -> list[dict]:
         if not item or item.get("type") != "story" or item.get("dead"):
             continue
         title = item.get("title") or ""
-        if not pattern.search(title):
+        if not hit(title, pattern):
             continue
         picked.append({
             "title": title,
@@ -83,38 +105,45 @@ def fetch_arxiv(cfg: dict) -> list[dict]:
     return papers
 
 
-def fetch_jqzx(cfg: dict) -> list[dict]:
-    resp = fetch("https://www.jiqizhixin.com/rss", log=log)
+def fetch_qbitai(cfg: dict) -> list[dict]:
+    resp = fetch("https://www.qbitai.com/feed", log=log)
     if resp is None:
-        log.warning("机器之心请求失败，跳过")
+        log.warning("量子位请求失败，跳过")
         return []
     items = parse_feed(resp.content)
     if not items:
-        log.warning("机器之心 RSS 已失效（重定向到网页），跳过")
+        log.warning("量子位 RSS 未解析到条目，跳过")
         return []
-    log.info("机器之心获取 %d 条", len(items))
+    log.info("量子位获取 %d 条", len(items))
+    # 兼容旧配置里的 jqzx_limit（机器之心时代的键名）
+    limit = cfg.get("qbitai_limit", cfg.get("jqzx_limit", 5))
     return [
         {"title": clean_text(i["title"], 200), "link": i["link"]}
-        for i in items[: cfg["jqzx_limit"]]
+        for i in items[:limit]
     ]
 
 
 def main() -> int:
+    from common import acquire_lock
+    if not acquire_lock(NAME):
+        log.warning("已有实例在运行，本次退出")
+        return 0
+
     cfg = load_config()["ai_news"]
-    pattern = build_keyword_pattern(cfg["keywords"])
+    pattern = compile_keywords(cfg["keywords"])
 
     hn = fetch_hn(cfg, pattern)
     arxiv = fetch_arxiv(cfg)
-    jqzx = fetch_jqzx(cfg)
+    qbitai = fetch_qbitai(cfg)
 
-    if not (hn or arxiv or jqzx):
+    if not (hn or arxiv or qbitai):
         log.error("三个来源均不可用，本次不推送")
         return 1
 
     seen = set(load_seen(NAME))
     sections = []
     pushed: list[str] = []
-    for title, items in (("🧠 <b>Hacker News</b>", hn), ("📄 <b>arXiv 最新论文</b>", arxiv), ("🇨🇳 <b>机器之心</b>", jqzx)):
+    for title, items in (("🧠 <b>Hacker News</b>", hn), ("📄 <b>arXiv 最新论文</b>", arxiv), ("🤖 <b>量子位</b>", qbitai)):
         fresh = [i for i in items if i["link"] not in seen]
         if not fresh:
             continue

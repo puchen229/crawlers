@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from common import esc, fmt_num, get_json, load_config, setup_logging
+from common import acquire_lock, esc, fmt_num, get_json, load_config, setup_logging
 from notify import is_dry_run, send_telegram
 from state import add_seen, load_seen
 
@@ -54,6 +54,10 @@ def fetch_all(cfg: dict) -> tuple[list[dict], list[dict]]:
 
 
 def main() -> int:
+    if not acquire_lock(NAME):
+        log.warning("已有实例在运行，本次退出")
+        return 0
+
     cfg = load_config()["video_trending"]
     ranking, popular = fetch_all(cfg)
     if not (ranking or popular):

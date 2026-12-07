@@ -7,15 +7,16 @@ from datetime import datetime
 from urllib.parse import urlsplit, urlunsplit
 
 from common import (
+    acquire_lock,
     clean_text,
     esc,
     fetch,
-    keyword_hit,
     load_config,
     parse_feed,
     parse_hostloc,
     setup_logging,
 )
+from keywords import compile_keywords, hit
 from notify import is_dry_run, send_telegram
 from state import add_seen, load_seen
 
@@ -59,13 +60,13 @@ def collect(cfg: dict) -> tuple[list[dict], int]:
     return items, failed
 
 
-def matches(text: str, keywords: list[str]) -> bool:
-    return keyword_hit(text, keywords)
-
-
 def main() -> int:
+    if not acquire_lock(NAME):
+        log.warning("已有实例在运行，本次退出")
+        return 0
+
     cfg = load_config()["vps_deals"]
-    keywords = cfg["keywords"]
+    pattern = compile_keywords(cfg["keywords"])
     limit = cfg.get("max_items_per_run", 15)
 
     items, failed = collect(cfg)
@@ -81,7 +82,7 @@ def main() -> int:
         if link in seen or link in picked_links:
             continue
         blob = f"{item['title']} {clean_text(item.get('summary'), 400)}"
-        if not matches(blob, keywords):
+        if not hit(blob, pattern):
             continue
         item["link"] = link
         item["summary"] = clean_text(item.get("summary"), 140)

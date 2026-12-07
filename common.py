@@ -1,6 +1,7 @@
-"""公共工具：配置、HTTP 请求（UA/超时/重试/限速）、RSS 解析、文本清洗。"""
+"""公共工具：配置、HTTP 请求（UA/超时/重试/限速）、RSS 解析、文本清洗、单实例锁。"""
 from __future__ import annotations
 
+import fcntl
 import html
 import json
 import logging
@@ -9,6 +10,7 @@ import re
 import sys
 import time
 import xml.etree.ElementTree as ET
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -39,13 +41,19 @@ def load_config() -> dict:
 
 
 def setup_logging(name: str) -> logging.Logger:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stdout,
-        force=True,
-    )
+    """stdout 输出（cron 重定向可用），同时写入 logs/<name>.log 并按 5MB×3 轮转。"""
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    root.handlers.clear()
+    root.addHandler(logging.StreamHandler(sys.stdout))
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(LOG_DIR / f"{name}.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        fh.setFormatter(fmt)
+        root.addHandler(fh)
+    except OSError:
+        pass  # 日志目录不可写时退回仅 stdout
     return logging.getLogger(name)
 
 
@@ -87,6 +95,10 @@ def fetch(
             return resp
         except requests.RequestException as exc:
             log.warning("请求失败（第 %d 次）%s：%s", attempt + 1, url, exc)
+            # 4xx 是客户端错误（404/403 等），重试不会成功，直接放弃
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status is not None and 400 <= status < 500:
+                break
             if attempt < retries:
                 time.sleep(2)
     return None
@@ -190,19 +202,17 @@ def absolute(link: str, base: str) -> str:
     return urljoin(base, link)
 
 
-def keyword_hit(text: str, keywords: list[str]) -> bool:
-    """关键词匹配：英文按词边界（允许复数），中文按子串；避免 ai 命中 said/training。"""
-    lowered = (text or "").lower()
-    for kw in keywords:
-        k = kw.lower().strip()
-        if not k:
-            continue
-        if k == "ai" and "openai" in lowered:
-            return True
-        if re.fullmatch(r"[a-z0-9$]+", k):
-            pattern = rf"(?<![a-z0-9]){re.escape(k)}(?:s)?(?![a-z0-9])"
-            if re.search(pattern, lowered):
-                return True
-        elif k in lowered:
-            return True
-    return False
+_lock_files: dict[str, object] = {}
+
+
+def acquire_lock(name: str) -> bool:
+    """进程级单实例锁（cron 防重入）。拿到锁返回 True 并持有到进程退出。"""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(DATA_DIR / f"{name}.lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return False
+    _lock_files[name] = fh  # 保持引用，防止文件句柄被 GC 释放锁
+    return True
