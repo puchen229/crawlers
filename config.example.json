@@ -1,0 +1,92 @@
+{
+  "TELEGRAM_BOT_TOKEN": "YOUR_BOT_TOKEN_HERE",
+  "TELEGRAM_CHAT_ID": "YOUR_CHAT_ID_HERE",
+  "request": {
+    "timeout": 15,
+    "retries": 1,
+    "sleep_min": 1.0,
+    "sleep_max": 2.0
+  },
+  "vps_deals": {
+    "max_items_per_run": 15,
+    "keywords": [
+      "CN2",
+      "GIA",
+      "香港",
+      "HK",
+      "1TB",
+      "1024G",
+      "流量",
+      "优惠",
+      "促销",
+      "特价",
+      "$5",
+      "5美元",
+      "美元"
+    ],
+    "sources": [
+      {
+        "name": "VPS小白 RSS",
+        "url": "https://www.vpsxb.com/feed",
+        "type": "rss"
+      },
+      {
+        "name": "VPS大玩家 RSS",
+        "url": "https://www.vpsdawanjia.com/feed",
+        "type": "rss"
+      },
+      {
+        "name": "Hostloc 美国VPS",
+        "url": "https://hostloc.com/forum.php?mod=forumdisplay&fid=45",
+        "type": "html"
+      },
+      {
+        "name": "LowEndTalk 优惠 RSS",
+        "url": "https://lowendtalk.com/discussions/feed.rss",
+        "type": "rss"
+      }
+    ]
+  },
+  "github_trending": {
+    "min_stars": 50,
+    "per_page": 20,
+    "ai_keywords": [
+      "ai",
+      "llm",
+      "agent",
+      "rag",
+      "diffusion",
+      "vision",
+      "ml",
+      "deepseek",
+      "openai",
+      "chatbot",
+      "transformer"
+    ],
+    "ai_limit": 5,
+    "overall_limit": 5
+  },
+  "ai_news": {
+    "hn_top_n": 30,
+    "hn_limit": 8,
+    "arxiv_limit": 5,
+    "jqzx_limit": 5,
+    "keywords": [
+      "AI",
+      "LLM",
+      "GPT",
+      "Claude",
+      "DeepSeek",
+      "agent",
+      "robot",
+      "chip",
+      "open source",
+      "model"
+    ]
+  },
+  "video_trending": {
+    "ranking_rid": 188,
+    "ranking_limit": 10,
+    "popular_limit": 10
+  }
+}
