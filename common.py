@@ -8,8 +8,10 @@ import logging
 import random
 import re
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urljoin
@@ -28,7 +30,7 @@ UA = (
 )
 
 _config: dict | None = None
-_session: requests.Session | None = None
+_thread_local = threading.local()
 _request_count = 0
 
 
@@ -58,14 +60,16 @@ def setup_logging(name: str) -> logging.Logger:
 
 
 def _get_session() -> requests.Session:
-    global _session
-    if _session is None:
-        _session = requests.Session()
-        _session.headers.update({
+    """线程内复用 session；并发抓取时每个线程独立一个，避免共享状态竞争。"""
+    s = getattr(_thread_local, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.headers.update({
             "User-Agent": UA,
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         })
-    return _session
+        _thread_local.session = s
+    return s
 
 
 def fetch(
@@ -74,9 +78,14 @@ def fetch(
     headers: dict | None = None,
     timeout: int | None = None,
     retries: int | None = None,
+    rate_limit: bool = True,
     log: logging.Logger | None = None,
 ) -> requests.Response | None:
-    """GET 请求。失败重试一次；两次请求之间 sleep 1-2 秒。失败返回 None。"""
+    """GET 请求。失败重试一次；限速开启时两次请求之间 sleep 1-2 秒。失败返回 None。
+
+    rate_limit=False 用于公共 API（Firebase / Algolia / GitHub API 等，无反爬限制），
+    可显著缩短抓取耗时。
+    """
     global _request_count
     cfg = load_config().get("request", {})
     timeout = timeout or cfg.get("timeout", 15)
@@ -86,7 +95,7 @@ def fetch(
     log = log or logging.getLogger("http")
 
     for attempt in range(retries + 1):
-        if _request_count > 0:
+        if rate_limit and _request_count > 0:
             time.sleep(random.uniform(sleep_min, sleep_max))
         _request_count += 1
         try:
@@ -104,8 +113,9 @@ def fetch(
     return None
 
 
-def get_json(url: str, *, headers: dict | None = None, log: logging.Logger | None = None):
-    resp = fetch(url, headers=headers, log=log)
+def get_json(url: str, *, headers: dict | None = None, rate_limit: bool = True,
+             log: logging.Logger | None = None):
+    resp = fetch(url, headers=headers, rate_limit=rate_limit, log=log)
     if resp is None:
         return None
     try:
@@ -144,7 +154,7 @@ def fmt_num(n) -> str:
 
 
 def parse_feed(content: bytes) -> list[dict]:
-    """解析 RSS 2.0 / Atom，返回 [{title, link, summary}]，保持原始顺序。"""
+    """解析 RSS 2.0 / Atom / RDF (RSS 1.0)，返回 [{title, link, summary}]，保持原始顺序。"""
     try:
         root = ET.fromstring(content)
     except ET.ParseError:
@@ -161,6 +171,17 @@ def parse_feed(content: bytes) -> list[dict]:
                 guid = (node.findtext("guid") or "").strip()
                 if guid.startswith("http"):
                     link = guid
+            if title and link:
+                items.append({"title": title, "link": link, "summary": summary})
+        return items
+
+    # RDF (RSS 1.0)，如 Solidot：item 直接挂在根节点下
+    if root.tag.endswith("RDF"):
+        ns = {"r": "http://purl.org/rss/1.0/"}
+        for node in root.findall("r:item", ns):
+            title = (node.findtext("r:title", default="", namespaces=ns) or "").strip()
+            link = (node.findtext("r:link", default="", namespaces=ns) or "").strip()
+            summary = node.findtext("r:description", default="", namespaces=ns) or ""
             if title and link:
                 items.append({"title": title, "link": link, "summary": summary})
         return items
@@ -200,6 +221,24 @@ def parse_hostloc(content: bytes, base_url: str) -> list[dict]:
 
 def absolute(link: str, base: str) -> str:
     return urljoin(base, link)
+
+
+def fetch_concurrent(jobs: list[tuple[str, callable]], *, workers: int = 4) -> dict:
+    """并发执行多个抓取任务。
+
+    jobs: [(key, fn)]，fn 是无参可调用（内部自行调用 fetch）。
+    返回 {key: 结果}；异常的 key 结果为 None，不会中断其他任务。
+    """
+    results: dict = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fn): key for key, fn in jobs}
+        for fut in as_completed(futures):
+            key = futures[fut]
+            try:
+                results[key] = fut.result()
+            except Exception:
+                results[key] = None
+    return results
 
 
 _lock_files: dict[str, object] = {}

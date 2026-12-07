@@ -1,6 +1,7 @@
 {
   "TELEGRAM_BOT_TOKEN": "YOUR_BOT_TOKEN_HERE",
   "TELEGRAM_CHAT_ID": "YOUR_CHAT_ID_HERE",
+  "charts": true,
   "request": {
     "timeout": 15,
     "retries": 1,
@@ -24,6 +25,13 @@
       "5美元",
       "美元"
     ],
+    "exclude_keywords": [
+      "游戏",
+      "小说",
+      "影视",
+      "讲座",
+      "激活码"
+    ],
     "sources": [
       {
         "name": "VPS大玩家 RSS",
@@ -38,6 +46,11 @@
       {
         "name": "LowEndTalk 优惠 RSS",
         "url": "https://lowendtalk.com/discussions/feed.rss",
+        "type": "rss"
+      },
+      {
+        "name": "LowEndBox 优惠 RSS",
+        "url": "https://lowendbox.com/feed/",
         "type": "rss"
       }
     ]
@@ -66,6 +79,7 @@
     "hn_limit": 8,
     "arxiv_limit": 5,
     "qbitai_limit": 5,
+    "solidot_limit": 5,
     "keywords": [
       "AI",
       "LLM",
@@ -82,6 +96,7 @@
   "video_trending": {
     "ranking_rid": 188,
     "ranking_limit": 10,
-    "popular_limit": 10
+    "popular_limit": 10,
+    "precious_limit": 10
   }
 }

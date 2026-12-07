@@ -7,9 +7,10 @@ from datetime import date, datetime, timedelta
 
 from bs4 import BeautifulSoup
 
+import charts
 from common import acquire_lock, esc, fetch, fmt_num, get_json, load_config, setup_logging
 from keywords import compile_keywords, hit
-from notify import is_dry_run, send_telegram
+from notify import is_dry_run, send_photo, send_telegram
 from state import add_seen, load_seen
 
 NAME = "github_trending"
@@ -103,32 +104,48 @@ def main() -> int:
         return 0
 
     ai_repos = [r for r in fresh if is_ai(r, ai_pattern)][: cfg["ai_limit"]]
-    overall = fresh[: cfg["overall_limit"]]
+    overall = [r for r in fresh if r not in ai_repos][: cfg["overall_limit"]]
 
     lines = [
         f"🔥 <b>GitHub 热门项目</b> · {datetime.now():%m-%d}",
-        f"口径：昨天以来新建、star &gt; {cfg['min_stars']}",
+        f"口径：昨天以来新建、star &gt; {cfg['min_stars']}（链接在下方按钮）",
         "",
         "🤖 <b>AI 相关</b>",
     ]
+    buttons: list[dict] = []
     if ai_repos:
         for i, repo in enumerate(ai_repos, 1):
-            lines.extend(block(repo, i))
+            lines.append(f"{i}. <b>{esc(repo['full_name'])}</b> · ⭐ {fmt_num(repo['stars'])}")
+            if repo["description"]:
+                lines.append(esc(repo["description"]))
+            buttons.append({"text": repo["full_name"][:40], "url": repo["url"]})
     else:
         lines.extend(["今日无 AI 相关新项目", ""])
 
     lines.append("📈 <b>总榜</b>")
     for i, repo in enumerate(overall, 1):
-        lines.extend(block(repo, i))
+        lines.append(f"{i}. <b>{esc(repo['full_name'])}</b> · ⭐ {fmt_num(repo['stars'])}")
+        if repo["description"]:
+            lines.append(esc(repo["description"]))
+        buttons.append({"text": repo["full_name"][:40], "url": repo["url"]})
 
     pushed = ai_repos + overall
-    ok = send_telegram("\n".join(lines).strip())
+    ok = send_telegram("\n".join(lines).strip(), buttons=buttons[:16])
     if ok:
         if is_dry_run():
             log.info("dry-run：AI %d 条、总榜 %d 条已生成，不写入 seen", len(ai_repos), len(overall))
         else:
             add_seen(NAME, [r["full_name"] for r in pushed])
             log.info("推送完成：AI %d 条，总榜 %d 条", len(ai_repos), len(overall))
+        root_cfg = load_config()
+        if root_cfg.get("charts", True):
+            png = charts.render_bar_chart(
+                "GitHub 热门推送统计",
+                [("AI 相关", len(ai_repos)), ("总榜", len(overall))],
+                color="#f59e0b",
+            )
+            if png:
+                send_photo(png, "本次 GitHub 热门推送条数")
         return 0
     log.error("推送失败，本次不记入 seen")
     return 1

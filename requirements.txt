@@ -1,2 +1,4 @@
 requests>=2.31
 beautifulsoup4>=4.12
+# 可选：Telegram 推送附带统计图表；未安装时推送正常、仅无图表
+Pillow>=10.0

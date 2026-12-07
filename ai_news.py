@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""AI/科技资讯：Hacker News + arXiv + 量子位，汇总一次推送。
+"""AI/科技资讯：Hacker News + arXiv + 量子位 + Solidot，并发抓取，汇总一次推送。
 
-HN 优先走 Algolia front_page API（一次请求拿到全部热门）；失败时回退到
-Firebase topstories 逐条拉取。
+- HN 优先走 Algolia front_page API（一次请求），失败回退 Firebase topstories
+- 各来源并发抓取；公共 API 不限速（rate_limit=False）
+- 链接转为 Telegram inline 按钮，消息更紧凑
+- 推送后附带一张来源条数统计图（Pillow 未安装时自动跳过）
 """
 from __future__ import annotations
 
@@ -10,9 +12,20 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
+from charts import render_bar_chart
+from common import (
+    acquire_lock,
+    clean_text,
+    esc,
+    fetch,
+    fetch_concurrent,
+    get_json,
+    load_config,
+    parse_feed,
+    setup_logging,
+)
 from keywords import compile_keywords, hit
-from common import clean_text, esc, fetch, get_json, load_config, parse_feed, setup_logging
-from notify import is_dry_run, send_telegram
+from notify import is_dry_run, send_photo, send_telegram
 from state import add_seen, load_seen
 
 NAME = "ai_news"
@@ -30,7 +43,8 @@ def fetch_hn(cfg: dict, pattern: re.Pattern) -> list[dict]:
 
 def _hn_front_page(cfg: dict, pattern: re.Pattern) -> list[dict]:
     data = get_json(
-        "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50", log=log
+        "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=50",
+        rate_limit=False, log=log,
     )
     if not isinstance(data, dict) or not data.get("hits"):
         return []
@@ -51,14 +65,24 @@ def _hn_front_page(cfg: dict, pattern: re.Pattern) -> list[dict]:
 
 
 def _hn_topstories(cfg: dict, pattern: re.Pattern) -> list[dict]:
-    ids = get_json("https://hacker-news.firebaseio.com/v0/topstories.json", log=log)
+    ids = get_json("https://hacker-news.firebaseio.com/v0/topstories.json",
+                   rate_limit=False, log=log)
     if not isinstance(ids, list) or not ids:
         log.warning("HN topstories 获取失败，跳过")
         return []
 
+    def _item(i: int, item_id):
+        return get_json(f"https://hacker-news.firebaseio.com/v0/item/{item_id}.json",
+                        rate_limit=False, log=log)
+
+    details = fetch_concurrent(
+        [(str(i), lambda i=i, iid=item_id: _item(i, iid))
+         for i, item_id in enumerate(ids[: cfg["hn_top_n"]], 1)],
+        workers=5,
+    )
     picked = []
-    for i, item_id in enumerate(ids[: cfg["hn_top_n"]], 1):
-        item = get_json(f"https://hacker-news.firebaseio.com/v0/item/{item_id}.json", log=log)
+    for i in sorted(details, key=int):
+        item = details[i]
         if not item or item.get("type") != "story" or item.get("dead"):
             continue
         title = item.get("title") or ""
@@ -66,11 +90,9 @@ def _hn_topstories(cfg: dict, pattern: re.Pattern) -> list[dict]:
             continue
         picked.append({
             "title": title,
-            "link": f"https://news.ycombinator.com/item?id={item_id}",
+            "link": f"https://news.ycombinator.com/item?id={ids[int(i) - 1]}",
             "score": item.get("score", 0),
         })
-        if i % 10 == 0:
-            log.info("HN 已检查 %d/%d", i, min(cfg["hn_top_n"], len(ids)))
     picked.sort(key=lambda x: x["score"], reverse=True)
     result = picked[: cfg["hn_limit"]]
     log.info("HN 命中 %d 条，取前 %d", len(picked), len(result))
@@ -83,7 +105,7 @@ def fetch_arxiv(cfg: dict) -> list[dict]:
         "?search_query=cat:cs.AI+OR+cat:cs.CL+OR+cat:cs.CV"
         f"&sortBy=submittedDate&sortOrder=descending&max_results={cfg['arxiv_limit'] * 2}"
     )
-    resp = fetch(url, log=log)
+    resp = fetch(url, rate_limit=False, log=log)
     if resp is None:
         log.warning("arXiv 请求失败，跳过")
         return []
@@ -117,57 +139,90 @@ def fetch_qbitai(cfg: dict) -> list[dict]:
     log.info("量子位获取 %d 条", len(items))
     # 兼容旧配置里的 jqzx_limit（机器之心时代的键名）
     limit = cfg.get("qbitai_limit", cfg.get("jqzx_limit", 5))
+    return [{"title": clean_text(i["title"], 200), "link": i["link"]} for i in items[:limit]]
+
+
+def fetch_solidot(cfg: dict) -> list[dict]:
+    resp = fetch("https://www.solidot.org/index.rss", log=log)
+    if resp is None:
+        log.warning("Solidot 请求失败，跳过")
+        return []
+    items = parse_feed(resp.content)
+    if not items:
+        log.warning("Solidot RSS 未解析到条目，跳过")
+        return []
+    log.info("Solidot 获取 %d 条", len(items))
     return [
         {"title": clean_text(i["title"], 200), "link": i["link"]}
-        for i in items[:limit]
+        for i in items[: cfg.get("solidot_limit", 5)]
     ]
 
 
 def main() -> int:
-    from common import acquire_lock
     if not acquire_lock(NAME):
         log.warning("已有实例在运行，本次退出")
         return 0
 
-    cfg = load_config()["ai_news"]
+    root_cfg = load_config()
+    cfg = root_cfg["ai_news"]
     pattern = compile_keywords(cfg["keywords"])
 
-    hn = fetch_hn(cfg, pattern)
-    arxiv = fetch_arxiv(cfg)
-    qbitai = fetch_qbitai(cfg)
+    results = fetch_concurrent([
+        ("hn", lambda: fetch_hn(cfg, pattern)),
+        ("arxiv", lambda: fetch_arxiv(cfg)),
+        ("solidot", lambda: fetch_solidot(cfg)),
+        ("qbitai", lambda: fetch_qbitai(cfg)),
+    ], workers=4)
+    hn = results["hn"] or []
+    arxiv = results["arxiv"] or []
+    solidot = results["solidot"] or []
+    qbitai = results["qbitai"] or []
 
-    if not (hn or arxiv or qbitai):
-        log.error("三个来源均不可用，本次不推送")
+    if not (hn or arxiv or solidot or qbitai):
+        log.error("四个来源均不可用，本次不推送")
         return 1
 
     seen = set(load_seen(NAME))
-    sections = []
-    pushed: list[str] = []
-    for title, items in (("🧠 <b>Hacker News</b>", hn), ("📄 <b>arXiv 最新论文</b>", arxiv), ("🤖 <b>量子位</b>", qbitai)):
+    sections: list[str] = []
+    buttons: list[dict] = []
+    pushed_counts: list[tuple[str, int]] = []
+    for label, emoji, items in (
+        ("Hacker News", "🧠", hn),
+        ("arXiv 最新论文", "📄", arxiv),
+        ("量子位", "🤖", qbitai),
+        ("Solidot", "🛰", solidot),
+    ):
         fresh = [i for i in items if i["link"] not in seen]
         if not fresh:
             continue
-        lines = [title]
+        lines = [f"{emoji} <b>{label}</b>"]
         for idx, item in enumerate(fresh, 1):
             score = f"（▲ {item['score']}）" if "score" in item else ""
             lines.append(f"{idx}. {esc(item['title'])}{score}")
-            lines.append(esc(item["link"]))
+            buttons.append({"text": item["title"][:40], "url": item["link"]})
         sections.append("\n".join(lines))
-        pushed.extend(i["link"] for i in fresh)
+        pushed_counts.append((label, len(fresh)))
 
     if not sections:
         log.info("没有新内容，不推送")
         return 0
 
-    header = f"📰 <b>AI 与科技资讯</b> · {datetime.now():%m-%d}\n今日精选 {len(pushed)} 条"
+    total = sum(n for _, n in pushed_counts)
+    header = f"📰 <b>AI 与科技资讯</b> · {datetime.now():%m-%d}\n今日精选 {total} 条（链接在下方按钮）"
     message = header + "\n\n" + "\n\n".join(sections)
-    ok = send_telegram(message)
+
+    ok = send_telegram(message, buttons=buttons[:16])
     if ok:
         if is_dry_run():
-            log.info("dry-run：%d 条消息已生成，不写入 seen", len(pushed))
+            log.info("dry-run：%d 条消息已生成，不写入 seen", total)
         else:
-            add_seen(NAME, pushed)
-            log.info("推送完成：%d 条", len(pushed))
+            add_seen(NAME, [b["url"] for b in buttons])
+            log.info("推送完成：%d 条", total)
+        # 统计图（best-effort）
+        if root_cfg.get("charts", True):
+            png = render_bar_chart("AI 资讯推送统计", pushed_counts)
+            if png:
+                send_photo(png, "本次 AI 资讯各来源推送条数")
         return 0
     log.error("推送失败，本次不记入 seen")
     return 1

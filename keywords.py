@@ -35,6 +35,19 @@ def compile_keywords(keywords: list[str] | None) -> re.Pattern:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-def hit(text: str | None, pattern: re.Pattern) -> bool:
-    """判断文本是否命中已编译的关键词正则。"""
-    return bool((text or "") and pattern.search(text))
+def hit(text: str | None, pattern: re.Pattern, exclude: re.Pattern | None = None) -> bool:
+    """判断文本是否命中关键词正则；exclude 命中时直接排除（返回 False）。"""
+    if not text:
+        return False
+    if exclude is not None and exclude.search(text):
+        return False
+    return bool(pattern.search(text))
+
+
+def build(keywords: list[str] | None, exclude_keywords: list[str] | None = None):
+    """便捷方法：同时编译包含与排除两组关键词，返回 (include, exclude)。
+
+    没有配置排除词时 exclude 为 None，hit() 直接跳过排除判断。
+    """
+    exclude = compile_keywords(exclude_keywords) if exclude_keywords else None
+    return compile_keywords(keywords), exclude
